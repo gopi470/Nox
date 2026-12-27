@@ -115,24 +115,27 @@
             <h1 class="page-title">Dashboard</h1>
             <p class="page-sub" id="dashboard-sub" style="margin: 0;">Real-time connection monitoring</p>
           </div>
-          <div style="display: flex; gap: 8px; align-items: center; margin-left: auto;">
-            <!-- Active Earbud Profile Indicator (Read-only) -->
-            <div class="earbud-switcher-container" id="earbud-switcher">
-              <div class="switcher-badge" id="active-earbud-badge" style="cursor: default; pointer-events: none; background: rgba(255, 255, 255, 0.05); border-color: var(--border); box-shadow: none;">
-                <span class="switcher-icon">🎧</span>
-                <span id="active-earbud-name">—</span>
+          <div style="display: flex; flex-direction: column; align-items: flex-end; gap: 4px; margin-left: auto;">
+            <div style="display: flex; gap: 8px; align-items: center;">
+              <!-- Active Earbud Profile Indicator (Read-only) -->
+              <div class="earbud-switcher-container" id="earbud-switcher">
+                <div class="switcher-badge" id="active-earbud-badge" style="cursor: default; pointer-events: none; background: rgba(255, 255, 255, 0.05); border-color: var(--border); box-shadow: none;">
+                  <span class="switcher-icon">🎧</span>
+                  <span id="active-earbud-name">—</span>
+                </div>
+              </div>
+              
+              <div id="bt-status-indicator" class="bt-indicator-badge bt-off">
+                <span class="bt-icon-wrapper">
+                  <svg class="bt-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M7 7l10 10-5 5V2l5 5L7 17"></path>
+                  </svg>
+                </span>
+                <span class="bt-status-text" id="bt-status-text">Bluetooth: Checking...</span>
+                <span class="bt-status-dot" id="bt-status-dot"></span>
               </div>
             </div>
-            
-            <div id="bt-status-indicator" class="bt-indicator-badge bt-off">
-              <span class="bt-icon-wrapper">
-                <svg class="bt-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M7 7l10 10-5 5V2l5 5L7 17"></path>
-                </svg>
-              </span>
-              <span class="bt-status-text" id="bt-status-text">Bluetooth: Checking...</span>
-              <span class="bt-status-dot" id="bt-status-dot"></span>
-            </div>
+            <div id="other-active-session-info" class="other-active-session-info" hidden></div>
           </div>
         </div>
         <div class="dashboard-body">

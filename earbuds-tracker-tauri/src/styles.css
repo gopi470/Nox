@@ -829,6 +829,16 @@ body.app-hidden *::after {
   box-shadow: 0 0 8px #818cf8;
 }
 
+.other-active-session-info {
+  font-size: 11px;
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.1);
+  border: 1px solid rgba(251, 191, 36, 0.25);
+  border-radius: 999px;
+  padding: 2px 10px;
+  line-height: 1.4;
+}
+
 /* Off/Disabled State */
 .bt-indicator-badge.bt-off {
   background: rgba(239, 68, 68, 0.06);

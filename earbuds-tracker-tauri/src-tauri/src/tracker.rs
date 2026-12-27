@@ -19,6 +19,7 @@ pub struct Snapshot {
     pub playing: bool,
     pub sess_conn: f64,
     pub sess_play: f64,
+    pub active_session_device: Option<String>,
     pub today: db::StatsPeriod,
     pub week: db::StatsPeriod,
     pub month: db::StatsPeriod,
@@ -27,6 +28,7 @@ pub struct Snapshot {
 
 struct Session {
     id: i64,
+    device_name: String,
     start_dt: NaiveDateTime,
     last_tick: Instant,
     connected_secs: f64,
@@ -361,6 +363,7 @@ impl Tracker {
                 let now_instant = Instant::now();
                 g.session = Some(Session {
                     id,
+                    device_name: current_dev.clone(),
                     start_dt: now,
                     last_tick: now_instant,
                     connected_secs: 0.0,
@@ -529,9 +532,11 @@ impl Tracker {
     }
 
     pub fn get_snapshot(&self) -> Snapshot {
-        let (sess_conn, sess_play) = {
+        let (sess_conn, sess_play, active_session_device) = {
             let g = self.inner.lock();
-            current_durations(&g)
+            let (c, p) = current_durations(&g);
+            let active_dev = g.session.as_ref().map(|s| s.device_name.clone());
+            (c, p, active_dev)
         };
         let connected = self.bt.is_connected();
         let playing   = self.audio.is_playing() && connected;
@@ -573,7 +578,7 @@ impl Tracker {
             s.playback  += sess_play;
         }
 
-        Snapshot { connected, playing, sess_conn, sess_play,
+        Snapshot { connected, playing, sess_conn, sess_play, active_session_device,
                    today: today_s, week: week_s, month: month_s, lifetime: life_s }
     }
 

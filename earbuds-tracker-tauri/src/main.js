@@ -980,12 +980,6 @@ function showSwitchProfileWarning(name) {
 
 async function selectActiveProfile(name) {
   if (name === currentDeviceName) return;
-  if (lastConnected) {
-    const confirmed = await showSwitchProfileWarning(name);
-    if (!confirmed) {
-      return;
-    }
-  }
   try {
     const profile = await invoke('switch_active_profile', { name });
     activeProfile = profile;
@@ -3290,8 +3284,18 @@ async function refreshSnapshot(forceRadioCheck = false) {
     return;
   }
 
-  const { connected, playing, sess_conn, sess_play, today, week, month, lifetime } = snap;
+  const { connected, playing, sess_conn, sess_play, active_session_device, today, week, month, lifetime } = snap;
   updateGraphDurationState(connected);
+
+  const otherSessionEl = document.getElementById('other-active-session-info');
+  if (otherSessionEl) {
+    if (active_session_device && active_session_device !== currentDeviceName) {
+      otherSessionEl.textContent = `Active session in ${active_session_device}`;
+      otherSessionEl.hidden = false;
+    } else {
+      otherSessionEl.hidden = true;
+    }
+  }
 
   // Fetch battery status if connected
   let batteryInfo = null;
@@ -3939,9 +3943,18 @@ authPwdInput && authPwdInput.addEventListener('keydown', (e) => {
 
 // ── Tauri event: backend pushed state-changed ─────────────────────────────────
 event.listen('state-changed', async () => {
+  const prevDev = currentDeviceName;
   await loadDeviceProfiles();
   if (typeof populateProfileSelectDropdown === 'function') {
     populateProfileSelectDropdown();
+  }
+  if (currentDeviceName !== prevDev) {
+    statsHistoryBoundsPromise = null;
+    statsWeekOffset = 0;
+    statsMaxWeekOffset = null;
+    localStorage.removeItem('last-battery-info');
+    updateBatteryUI(null);
+    refreshActivePage();
   }
   refreshSnapshot();
 });

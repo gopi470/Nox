@@ -65,9 +65,23 @@ impl AppAudioMonitor {
 
                 // key: process_name  value: (db_event_id, silence_ticks)
                 let mut active: HashMap<String, (i64, u32)> = HashMap::new();
+                let mut last_sess_id: Option<i64> = None;
 
                 while !stop_flag.load(Ordering::SeqCst) {
                     let sess_id = get_session_id();
+
+                    // If session ended or handed over directly from one session_id to another,
+                    // close all open app events from the previous session first.
+                    if sess_id != last_sess_id {
+                        let drained: Vec<(String, i64)> = active
+                            .drain()
+                            .map(|(app, (eid, _))| (app, eid))
+                            .collect();
+                        for (app, eid) in drained {
+                            on_stop(eid, app);
+                        }
+                        last_sess_id = sess_id;
+                    }
 
                     if let Some(sid) = sess_id {
                         let dev_name = device_name_lock.read().to_lowercase();
