@@ -293,7 +293,18 @@ fn get_battery_interval(state: State<TrackerState>) -> u64 {
 #[tauri::command]
 fn set_battery_interval(secs: u64, state: State<TrackerState>) {
     state.set_battery_interval_secs(secs);
-    update_settings(|s| s.battery_interval = secs);
+    let active_dev = state.get_device_name();
+    update_settings(|s| {
+        s.battery_interval = secs;
+        let target = if !active_dev.is_empty() {
+            active_dev.as_str()
+        } else {
+            s.active_device.as_str()
+        };
+        if let Some(p) = s.device_profiles.iter_mut().find(|p| p.friendly_name == target) {
+            p.battery_interval = secs;
+        }
+    });
 }
 
 #[tauri::command]
@@ -304,7 +315,18 @@ fn get_battery_step(state: State<TrackerState>) -> u8 {
 #[tauri::command]
 fn set_battery_step(step: u8, state: State<TrackerState>) {
     state.set_battery_step(step);
-    update_settings(|s| s.battery_step = step);
+    let active_dev = state.get_device_name();
+    update_settings(|s| {
+        s.battery_step = step;
+        let target = if !active_dev.is_empty() {
+            active_dev.as_str()
+        } else {
+            s.active_device.as_str()
+        };
+        if let Some(p) = s.device_profiles.iter_mut().find(|p| p.friendly_name == target) {
+            p.battery_step = step;
+        }
+    });
 }
 
 #[tauri::command]

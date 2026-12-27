@@ -201,17 +201,19 @@ function getLocalDateString(date = new Date()) {
 }
 
 function getCachedTodayPlaybackSecs() {
-  const cacheDate = localStorage.getItem('daily-playback-cache-date');
+  const dev = currentDeviceName || 'default';
+  const cacheDate = localStorage.getItem(`daily-playback-cache-date:${dev}`);
   if (cacheDate !== getLocalDateString()) return 0;
 
-  const cachedSecs = parseFloat(localStorage.getItem('daily-playback-cache-secs') || '0');
+  const cachedSecs = parseFloat(localStorage.getItem(`daily-playback-cache-secs:${dev}`) || '0');
   return Number.isFinite(cachedSecs) ? cachedSecs : 0;
 }
 
 function storeTodayPlaybackSecs(secs) {
   if (!Number.isFinite(secs) || secs < 0) return;
-  localStorage.setItem('daily-playback-cache-date', getLocalDateString());
-  localStorage.setItem('daily-playback-cache-secs', String(secs));
+  const dev = currentDeviceName || 'default';
+  localStorage.setItem(`daily-playback-cache-date:${dev}`, getLocalDateString());
+  localStorage.setItem(`daily-playback-cache-secs:${dev}`, String(secs));
 }
 
 // Elements
@@ -816,6 +818,19 @@ async function restoreSettingsFromBackup(settings = {}) {
   updateDailyStatsAndChart();
 }
 
+function syncProfileSettingsUI() {
+  if (!activeProfile) return;
+  if (typeof activeProfile.battery_interval === 'number') {
+    batteryPollIntervalSec = activeProfile.battery_interval;
+    const intervalSelect = document.getElementById('battery-interval-select');
+    if (intervalSelect) intervalSelect.value = String(batteryPollIntervalSec);
+  }
+  if (typeof activeProfile.battery_step === 'number') {
+    const stepSelect = document.getElementById('battery-step-select');
+    if (stepSelect) stepSelect.value = String(activeProfile.battery_step);
+  }
+}
+
 async function loadDeviceProfiles() {
   try {
     const [active, profiles] = await invoke('get_device_profiles');
@@ -844,8 +859,9 @@ async function loadDeviceProfiles() {
     // Render dropdown list
     renderSwitcherDropdown();
     
-    // Update layout based on protocol mode
+    // Update layout based on protocol mode & sync per-profile settings UI
     updateBatteryCardLayout();
+    syncProfileSettingsUI();
   } catch (err) {
     console.error("Failed to load device profiles", err);
   }
@@ -996,8 +1012,12 @@ async function selectActiveProfile(name) {
     const subEl = document.getElementById('dashboard-sub');
     if (subEl) subEl.textContent = `Real-time connection monitoring for ${name}`;
     
-    // Rerender dropdown active state
+    // Rerender dropdown active state & settings UI
     renderSwitcherDropdown();
+    if (typeof populateProfileSelectDropdown === 'function') {
+      populateProfileSelectDropdown();
+    }
+    syncProfileSettingsUI();
     
     // Update battery card layout and values
     updateBatteryCardLayout();
