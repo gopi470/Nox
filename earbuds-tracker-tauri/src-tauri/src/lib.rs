@@ -5,6 +5,7 @@ mod audio;
 mod app_audio;
 mod tracker;
 mod spp;
+mod pnp;
 
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -153,9 +154,12 @@ impl AutoBackupInterval {
     }
 }
 
-pub(crate) fn load_settings() -> AppSettings {
+static SETTINGS_CACHE: once_cell::sync::Lazy<parking_lot::RwLock<Option<AppSettings>>> =
+    once_cell::sync::Lazy::new(|| parking_lot::RwLock::new(None));
+
+fn read_settings_from_disk() -> AppSettings {
     let path = settings_file();
-    let mut settings = match std::fs::read_to_string(&path) {
+    match std::fs::read_to_string(&path) {
         Ok(raw) => match serde_json::from_str::<AppSettings>(&raw) {
             Ok(s) => s,
             Err(err) => {
@@ -164,9 +168,16 @@ pub(crate) fn load_settings() -> AppSettings {
             }
         },
         Err(_) => AppSettings::default(),
-    };
+    }
+}
 
-    settings
+pub(crate) fn load_settings() -> AppSettings {
+    if let Some(cached) = SETTINGS_CACHE.read().as_ref() {
+        return cached.clone();
+    }
+    let loaded = read_settings_from_disk();
+    *SETTINGS_CACHE.write() = Some(loaded.clone());
+    loaded
 }
 
 fn save_settings_to_disk(settings: &AppSettings) {
@@ -175,6 +186,7 @@ fn save_settings_to_disk(settings: &AppSettings) {
     if let Ok(pretty) = serde_json::to_string_pretty(settings) {
         let _ = std::fs::write(settings_file(), pretty);
     }
+    *SETTINGS_CACHE.write() = Some(settings.clone());
 }
 
 fn update_settings<F: FnOnce(&mut AppSettings)>(mutator: F) -> AppSettings {
@@ -443,14 +455,27 @@ struct AutoBackupResult {
 }
 
 #[tauri::command]
-fn import_all_data(data: String, state: State<TrackerState>) -> bool {
-    match serde_json::from_str::<db::BackupData>(&data) {
-        Ok(backup) => {
-            db::import_backup(&backup, &state.get_device_name());
-            true
+async fn import_all_data(data: String, state: State<'_, TrackerState>) -> Result<bool, String> {
+    let default_dev = state.get_device_name();
+    let tracker = Arc::clone(&*state);
+    let ok = tokio::task::spawn_blocking(move || {
+        let backup = match serde_json::from_str::<db::BackupData>(&data) {
+            Ok(b) => b,
+            Err(e) => {
+                log::error!("import_all_data: failed to parse backup JSON: {}", e);
+                return false;
+            }
+        };
+        if let Err(e) = db::import_backup(&backup, &default_dev) {
+            log::error!("import_all_data: import_backup failed: {}", e);
+            return false;
         }
-        Err(_) => false,
-    }
+        tracker.invalidate_stats_cache();
+        true
+    })
+    .await
+    .map_err(|e| format!("import task failed: {e}"))?;
+    Ok(ok)
 }
 
 #[tauri::command]
@@ -508,50 +533,30 @@ pub struct PairedDevice {
 async fn get_paired_devices() -> Vec<PairedDevice> {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        // Output "FriendlyName|MAC" pairs so we capture both in one pass.
-        // The InstanceId for Bluetooth PnP devices contains DEV_<12-hex-char-MAC>.
-        let script = r#"
-Get-PnpDevice -Class Bluetooth |
-  Where-Object { $_.FriendlyName -notlike '*Enumerator*' -and
-                 $_.FriendlyName -notlike '*Intel*'      -and
-                 $_.FriendlyName -notlike '*RFCOMM*'     -and
-                 $_.FriendlyName -notlike '*Microsoft*'  -and
-                 $_.FriendlyName -notlike '*Transport*'  -and
-                 $_.FriendlyName -notlike '*Adapter*' } |
-  ForEach-Object {
-    $mac = ''
-    if ($_.InstanceId -match 'DEV_([0-9A-Fa-f]{12})') { $mac = $Matches[1] }
-    "$($_.FriendlyName)|$mac"
-  }
-"#;
-        let mut command = std::process::Command::new("powershell");
-        command.creation_flags(0x08000000);
-        let output = command
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .output();
-
-        if let Ok(out) = output {
-            let s = String::from_utf8_lossy(&out.stdout);
-            let mut seen = std::collections::HashSet::new();
-            let mut devices: Vec<PairedDevice> = s
-                .lines()
-                .filter_map(|l| {
-                    let l = l.trim();
-                    if l.is_empty() { return None; }
-                    let mut parts = l.splitn(2, '|');
-                    let name = parts.next()?.trim().to_string();
-                    let mac  = parts.next().unwrap_or("").trim().to_string();
-                    if name.is_empty() { return None; }
-                    Some(PairedDevice { name, mac })
-                })
-                .filter(|d| seen.insert(d.name.clone()))
-                .collect();
-            devices.sort_by(|a, b| a.name.cmp(&b.name));
-            devices
-        } else {
-            vec![]
-        }
+        const EXCLUDED: [&str; 6] = [
+            "enumerator",
+            "intel",
+            "rfcomm",
+            "microsoft",
+            "transport",
+            "adapter",
+        ];
+        let mut seen = std::collections::HashSet::new();
+        let mut devices: Vec<PairedDevice> = crate::pnp::list_bluetooth_devices()
+            .into_iter()
+            .filter_map(|(name, mac)| {
+                let lower = name.to_lowercase();
+                if name.is_empty() || EXCLUDED.iter().any(|ex| lower.contains(ex)) {
+                    return None;
+                }
+                if !seen.insert(name.clone()) {
+                    return None;
+                }
+                Some(PairedDevice { name, mac })
+            })
+            .collect();
+        devices.sort_by(|a, b| a.name.cmp(&b.name));
+        devices
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -687,6 +692,15 @@ fn get_device_profiles() -> (String, Vec<DeviceProfile>) {
     (s.active_device, s.device_profiles)
 }
 
+fn apply_active_profile(profile: &DeviceProfile, state: &Tracker) {
+    state.set_device_name(&profile.friendly_name);
+    state.set_mac_address(profile.mac_address.clone());
+    state.set_brand(&profile.brand);
+    state.set_protocol_mode(&profile.protocol_mode);
+    state.set_battery_interval_secs(profile.battery_interval);
+    state.set_battery_step(profile.battery_step);
+}
+
 #[tauri::command]
 fn switch_active_profile(name: String, state: tauri::State<'_, TrackerState>) -> Result<DeviceProfile, String> {
     let mut updated_profile: Option<DeviceProfile> = None;
@@ -703,13 +717,7 @@ fn switch_active_profile(name: String, state: tauri::State<'_, TrackerState>) ->
     });
 
     if let Some(profile) = updated_profile {
-        // Reconfigure the running tracker instance
-        state.set_device_name(&profile.friendly_name);
-        state.set_mac_address(profile.mac_address.clone());
-        state.set_brand(&profile.brand);
-        state.set_protocol_mode(&profile.protocol_mode);
-        state.set_battery_interval_secs(profile.battery_interval);
-        state.set_battery_step(profile.battery_step);
+        apply_active_profile(&profile, &state);
         Ok(profile)
     } else {
         Err("Profile not found".to_string())
@@ -808,6 +816,7 @@ fn delete_device_profile(name: String, state: tauri::State<'_, TrackerState>) ->
     });
 
     db::delete_profile_data(&name);
+    state.invalidate_stats_cache();
 
     if active_was_deleted {
         if let Some(profile) = fallback_profile {
@@ -967,6 +976,43 @@ fn export_session(session_id: i64, format: String) -> String {
 
 static IS_EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+fn hide_and_suspend_window(win: &tauri::WebviewWindow) {
+    win.hide().ok();
+    #[cfg(target_os = "windows")]
+    {
+        let _ = win.with_webview(|wv| unsafe {
+            use windows_core_61::Interface;
+            let controller = wv.controller();
+            let _ = controller.SetIsVisible(false);
+            if let Ok(core) = controller.CoreWebView2() {
+                if let Ok(core3) = core.cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3>() {
+                    let handler = webview2_com::TrySuspendCompletedHandler::create(Box::new(|_res, _is_suspended| Ok(())));
+                    let _ = core3.TrySuspend(&handler);
+                }
+            }
+        });
+    }
+}
+
+fn show_and_resume_window(win: &tauri::WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = win.with_webview(|wv| unsafe {
+            use windows_core_61::Interface;
+            let controller = wv.controller();
+            if let Ok(core) = controller.CoreWebView2() {
+                if let Ok(core3) = core.cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3>() {
+                    let _ = core3.Resume();
+                }
+            }
+            let _ = controller.SetIsVisible(true);
+        });
+    }
+    win.show().ok();
+    win.unminimize().ok();
+    win.set_focus().ok();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     env_logger::init();
@@ -1059,9 +1105,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             if let Some(win) = app.get_webview_window("main") {
-                let _ = win.show();
-                let _ = win.unminimize();
-                let _ = win.set_focus();
+                show_and_resume_window(&win);
             }
         }))
         .plugin(tauri_plugin_shell::init())
@@ -1096,10 +1140,14 @@ pub fn run() {
                 }
             }
 
-            // Wire state-change → push event to frontend
+            // Wire state-change → push event to frontend (only while window is visible)
             let notify_handle = handle.clone();
             *tracker.on_state_change.lock() = Some(Box::new(move || {
-                let _ = notify_handle.emit("state-changed", ());
+                if let Some(w) = notify_handle.get_webview_window("main") {
+                    if w.is_visible().unwrap_or(false) {
+                        let _ = notify_handle.emit("state-changed", ());
+                    }
+                }
             }));
 
             // Wire protocol discovery → persist the discovered mode back into settings.json
@@ -1121,6 +1169,78 @@ pub fn run() {
                     // Emit state-changed event so the frontend loads the updated settings & layout
                     let _ = notify_handle.emit("state-changed", ());
                 }));
+            }
+
+            // Wire automatic profile switching & audio output handover
+            {
+                let tracker_ref = Arc::clone(&tracker);
+                *tracker.on_auto_switch_check.lock() = Some(Box::new(
+                    move |default_output, active_endpoints, current_connected| {
+                        let settings = load_settings();
+                        if settings.device_profiles.len() < 2 {
+                            return false;
+                        }
+                        let current_dev = tracker_ref.get_device_name();
+
+                        let find_best_match = |haystack: &str| -> Option<DeviceProfile> {
+                            settings
+                                .device_profiles
+                                .iter()
+                                .filter(|p| {
+                                    let needle = p.friendly_name.trim().to_lowercase();
+                                    !needle.is_empty() && haystack.contains(&needle)
+                                })
+                                .max_by_key(|p| p.friendly_name.len())
+                                .cloned()
+                        };
+
+                        // Priority 1: Windows default audio output device (handover detection)
+                        let mut target_profile: Option<DeviceProfile> =
+                            default_output.and_then(&find_best_match);
+
+                        // Priority 2: Only if current profile is disconnected, check any active
+                        // WASAPI endpoint or present MMDEVAPI device for another saved profile.
+                        if target_profile.is_none() && !current_connected {
+                            target_profile = active_endpoints
+                                .iter()
+                                .filter_map(|ep| find_best_match(ep))
+                                .max_by_key(|p| p.friendly_name.len());
+
+                            if target_profile.is_none() {
+                                target_profile = settings
+                                    .device_profiles
+                                    .iter()
+                                    .filter(|p| p.friendly_name != current_dev)
+                                    .find(|p| {
+                                        let needle = p.friendly_name.trim().to_lowercase();
+                                        !needle.is_empty()
+                                            && crate::pnp::is_mmdevapi_present(&needle).unwrap_or(false)
+                                    })
+                                    .cloned();
+                            }
+                        }
+
+                        if let Some(profile) = target_profile {
+                            if profile.friendly_name != current_dev {
+                                log::info!(
+                                    "Auto-switching active profile: '{}' -> '{}' (handover={})",
+                                    current_dev,
+                                    profile.friendly_name,
+                                    current_connected
+                                );
+                                update_settings(|s| {
+                                    s.active_device = profile.friendly_name.clone();
+                                    s.target_device = profile.friendly_name.clone();
+                                    s.battery_interval = profile.battery_interval;
+                                    s.battery_step = profile.battery_step;
+                                });
+                                apply_active_profile(&profile, &tracker_ref);
+                                return true;
+                            }
+                        }
+                        false
+                    },
+                ));
             }
 
             // Start background monitors
@@ -1179,8 +1299,7 @@ pub fn run() {
                 std::thread::sleep(std::time::Duration::from_millis(1500));
                 if !is_silent && !startup_tracker.is_connected() {
                     if let Some(win) = startup_handle.get_webview_window("main") {
-                        win.show().ok();
-                        win.set_focus().ok();
+                        show_and_resume_window(&win);
                     }
                 }
             });
@@ -1189,7 +1308,7 @@ pub fn run() {
             #[cfg(desktop)]
             {
                 let win = app.get_webview_window("main").unwrap();
-                win.hide().ok();
+                hide_and_suspend_window(&win);
 
                 // Tray icon menu
                 use tauri::menu::{MenuBuilder, MenuItemBuilder};
@@ -1234,8 +1353,7 @@ pub fn run() {
                             }
                             "show" => {
                                 if let Some(w) = app_handle.get_webview_window("main") {
-                                    w.show().ok();
-                                    w.set_focus().ok();
+                                    show_and_resume_window(&w);
                                 }
                             }
                             _ => {}
@@ -1245,10 +1363,9 @@ pub fn run() {
                         if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
                             if let Some(w) = tray_handle.get_webview_window("main") {
                                 if w.is_visible().unwrap_or(false) {
-                                    w.hide().ok();
+                                    hide_and_suspend_window(&w);
                                 } else {
-                                    w.show().ok();
-                                    w.set_focus().ok();
+                                    show_and_resume_window(&w);
                                 }
                             }
                         }
@@ -1259,11 +1376,25 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if !IS_EXITING.load(std::sync::atomic::Ordering::Relaxed) {
-                    window.hide().ok();
-                    api.prevent_close();
+            match event {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    if !IS_EXITING.load(std::sync::atomic::Ordering::Relaxed) {
+                        if let Some(ww) = window.app_handle().get_webview_window(window.label()) {
+                            hide_and_suspend_window(&ww);
+                        } else {
+                            window.hide().ok();
+                        }
+                        api.prevent_close();
+                    }
                 }
+                tauri::WindowEvent::Resized(_) => {
+                    if window.is_minimized().unwrap_or(false) {
+                        if let Some(ww) = window.app_handle().get_webview_window(window.label()) {
+                            hide_and_suspend_window(&ww);
+                        }
+                    }
+                }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![

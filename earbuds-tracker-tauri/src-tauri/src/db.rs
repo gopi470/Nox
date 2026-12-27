@@ -341,9 +341,13 @@ pub struct AppAudioEventBackupRow {
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct BackupData {
+    #[serde(default)]
     pub sessions: Vec<SessionBreakdownRow>,
+    #[serde(default)]
     pub daily_stats: Vec<DailyStatsRow>,
+    #[serde(default)]
     pub app_audio_events: Vec<AppAudioEventBackupRow>,
+    #[serde(default)]
     pub query_logs: Vec<QueryLogRow>,
 }
 
@@ -481,89 +485,109 @@ pub fn export_backup() -> BackupData {
     }
 }
 
-pub fn import_backup(backup: &BackupData, default_device_name: &str) {
+pub fn import_backup(backup: &BackupData, default_device_name: &str) -> std::result::Result<(), String> {
     // 1. Delete all existing profile-specific query log DB files
     for (_, path) in get_all_profile_db_paths() {
         let _ = std::fs::remove_file(path);
     }
 
-    let mut db = conn().lock();
-    let tx = db.transaction().expect("begin import transaction failed");
+    {
+        let mut db = conn().lock();
+        let tx = db.transaction().map_err(|e| format!("begin import transaction failed: {e}"))?;
 
-    tx.execute_batch(
-        "DELETE FROM sessions;
-         DELETE FROM daily_stats;
-         DELETE FROM app_audio_events;
-         DELETE FROM query_logs;
-         DELETE FROM sqlite_sequence WHERE name IN ('sessions', 'app_audio_events', 'query_logs');",
-    )
-    .ok();
-
-    for row in &backup.sessions {
-        let dev_name = row.device_name.as_deref().unwrap_or(default_device_name);
-        let dev_name = if dev_name.is_empty() { default_device_name } else { dev_name };
-        tx.execute(
-            "INSERT INTO sessions (
-                id, session_start, session_end, connected_secs, playback_secs,
-                bat_left_connect, bat_right_connect, bat_case_connect,
-                bat_left_disc, bat_right_disc, bat_case_disc, notes, interrupted, device_name
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![
-                row.id,
-                row.session_start,
-                row.session_end,
-                row.connected_secs,
-                row.playback_secs,
-                row.bat_left_connect,
-                row.bat_right_connect,
-                row.bat_case_connect,
-                row.bat_left_disc,
-                row.bat_right_disc,
-                row.bat_case_disc,
-                row.notes,
-                row.interrupted,
-                dev_name,
-            ],
+        tx.execute_batch(
+            "DELETE FROM sessions;
+             DELETE FROM daily_stats;
+             DELETE FROM app_audio_events;
+             DELETE FROM query_logs;
+             DELETE FROM sqlite_sequence WHERE name IN ('sessions', 'app_audio_events', 'query_logs');",
         )
-        .expect("failed to import session row");
+        .map_err(|e| format!("clear existing tables failed: {e}"))?;
+
+        for row in &backup.sessions {
+            let dev_name = row.device_name.as_deref().unwrap_or(default_device_name);
+            let dev_name = if dev_name.is_empty() { default_device_name } else { dev_name };
+            tx.execute(
+                "INSERT OR REPLACE INTO sessions (
+                    id, session_start, session_end, connected_secs, playback_secs,
+                    bat_left_connect, bat_right_connect, bat_case_connect,
+                    bat_left_disc, bat_right_disc, bat_case_disc, notes, interrupted, device_name
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    row.id,
+                    row.session_start,
+                    row.session_end,
+                    row.connected_secs,
+                    row.playback_secs,
+                    row.bat_left_connect,
+                    row.bat_right_connect,
+                    row.bat_case_connect,
+                    row.bat_left_disc,
+                    row.bat_right_disc,
+                    row.bat_case_disc,
+                    row.notes,
+                    row.interrupted,
+                    dev_name,
+                ],
+            )
+            .map_err(|e| format!("failed to import session row {}: {e}", row.id))?;
+        }
+
+        for row in &backup.daily_stats {
+            tx.execute(
+                "INSERT OR REPLACE INTO daily_stats (day, connected_secs, playback_secs) VALUES (?1, ?2, ?3)",
+                params![row.day, row.connected_secs, row.playback_secs],
+            )
+            .map_err(|e| format!("failed to import daily row {}: {e}", row.day))?;
+        }
+
+        for row in &backup.app_audio_events {
+            tx.execute(
+                "INSERT OR REPLACE INTO app_audio_events (id, session_id, process_name, start_ts, end_ts, duration_secs)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    row.id,
+                    row.session_id,
+                    row.process_name,
+                    row.start_ts,
+                    row.end_ts,
+                    row.duration_secs,
+                ],
+            )
+            .map_err(|e| format!("failed to import app audio row {}: {e}", row.id))?;
+        }
+
+        tx.commit().map_err(|e| format!("commit import transaction failed: {e}"))?;
     }
 
-    for row in &backup.daily_stats {
-        tx.execute(
-            "INSERT INTO daily_stats (day, connected_secs, playback_secs) VALUES (?1, ?2, ?3)",
-            params![row.day, row.connected_secs, row.playback_secs],
-        )
-        .expect("failed to import daily row");
+    // 2. Group query logs by profile device_name and insert in one transaction per profile DB
+    let mut session_dev_map: std::collections::HashMap<i64, &str> =
+        std::collections::HashMap::with_capacity(backup.sessions.len());
+    for s in &backup.sessions {
+        if let Some(d) = s.device_name.as_deref() {
+            if !d.is_empty() {
+                session_dev_map.insert(s.id, d);
+            }
+        }
     }
 
-    for row in &backup.app_audio_events {
-        tx.execute(
-            "INSERT INTO app_audio_events (id, session_id, process_name, start_ts, end_ts, duration_secs)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                row.id,
-                row.session_id,
-                row.process_name,
-                row.start_ts,
-                row.end_ts,
-                row.duration_secs,
-            ],
-        )
-        .expect("failed to import app audio row");
-    }
-
-    // Import query logs to their profile-specific databases
+    let mut logs_by_dev: std::collections::HashMap<&str, Vec<&QueryLogRow>> =
+        std::collections::HashMap::new();
     for row in &backup.query_logs {
-        let dev_name = backup.sessions.iter()
-            .find(|s| s.id == row.session_id)
-            .and_then(|s| s.device_name.as_deref())
+        let dev_name = session_dev_map
+            .get(&row.session_id)
+            .copied()
+            .filter(|d| !d.is_empty())
             .unwrap_or(default_device_name);
-        let dev_name = if dev_name.is_empty() { default_device_name } else { dev_name };
+        logs_by_dev.entry(dev_name).or_default().push(row);
+    }
 
+    for (dev_name, rows) in logs_by_dev {
         let db_path = get_profile_db_path(dev_name);
-        if let Ok(db_conn) = Connection::open(&db_path) {
-            db_conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS query_logs (
+        if let Ok(mut db_conn) = Connection::open(&db_path) {
+            let _ = db_conn.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE IF NOT EXISTS query_logs (
                      id             INTEGER PRIMARY KEY AUTOINCREMENT,
                      session_id     INTEGER NOT NULL,
                      session_start  TEXT NOT NULL,
@@ -572,25 +596,28 @@ pub fn import_backup(backup: &BackupData, default_device_name: &str) {
                      details        TEXT NOT NULL
                  );
                  CREATE INDEX IF NOT EXISTS idx_query_logs_session_time
-                     ON query_logs(session_id, event_ts DESC);"
-            ).ok();
-
-            db_conn.execute(
-                "INSERT INTO query_logs (id, session_id, session_start, event_ts, action, details)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    row.id,
-                    row.session_id,
-                    row.session_start,
-                    row.event_ts,
-                    row.action,
-                    row.details,
-                ],
-            ).ok();
+                     ON query_logs(session_id, event_ts DESC);",
+            );
+            if let Ok(qtx) = db_conn.transaction() {
+                for row in rows {
+                    let _ = qtx.execute(
+                        "INSERT INTO query_logs (session_id, session_start, event_ts, action, details)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            row.session_id,
+                            row.session_start,
+                            row.event_ts,
+                            row.action,
+                            row.details,
+                        ],
+                    );
+                }
+                let _ = qtx.commit();
+            }
         }
     }
 
-    tx.commit().expect("commit import transaction failed");
+    Ok(())
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1371,5 +1398,93 @@ mod tests {
         assert!(path_str.contains(mock_val));
         assert!(path_str.contains("EarbudsTracker"));
         assert!(path_str.contains("query_log_EnvTest.db"));
+    }
+
+    #[test]
+    fn test_import_backup_two_profiles_and_duplicates() {
+        let _lock = setup_db();
+        let temp_dir = std::env::temp_dir().join("nox_import_test_appdata");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let original_appdata = std::env::var("APPDATA");
+        std::env::set_var("APPDATA", &temp_dir);
+
+        let backup = BackupData {
+            sessions: vec![
+                SessionBreakdownRow {
+                    id: 1,
+                    session_start: "2026-12-26T10:00:00".into(),
+                    session_end: "2026-12-26T10:30:00".into(),
+                    connected_secs: 1800.0,
+                    playback_secs: 1500.0,
+                    bat_left_connect: Some(100),
+                    bat_right_connect: Some(100),
+                    bat_case_connect: Some(90),
+                    bat_left_disc: Some(80),
+                    bat_right_disc: Some(80),
+                    bat_case_disc: Some(90),
+                    notes: Some("Profile 1".into()),
+                    interrupted: 0,
+                    device_name: Some("CMF Buds 2a".into()),
+                },
+                SessionBreakdownRow {
+                    id: 2,
+                    session_start: "2026-12-26T11:00:00".into(),
+                    session_end: "2026-12-26T11:20:00".into(),
+                    connected_secs: 1200.0,
+                    playback_secs: 1000.0,
+                    bat_left_connect: Some(90),
+                    bat_right_connect: Some(90),
+                    bat_case_connect: Some(85),
+                    bat_left_disc: Some(75),
+                    bat_right_disc: Some(75),
+                    bat_case_disc: Some(85),
+                    notes: Some("Profile 2".into()),
+                    interrupted: 0,
+                    device_name: Some("Galaxy Buds2".into()),
+                },
+            ],
+            daily_stats: vec![
+                DailyStatsRow {
+                    day: "2026-12-26".into(),
+                    connected_secs: 1800.0,
+                    playback_secs: 1500.0,
+                },
+                // Duplicate day should not panic
+                DailyStatsRow {
+                    day: "2026-12-26".into(),
+                    connected_secs: 3000.0,
+                    playback_secs: 2500.0,
+                },
+            ],
+            app_audio_events: vec![],
+            query_logs: vec![
+                QueryLogRow {
+                    id: 1,
+                    session_id: 1,
+                    session_start: "2026-12-26T10:00:00".into(),
+                    event_ts: "2026-12-26T10:00:05".into(),
+                    action: "Battery query sent".into(),
+                    details: "Polling CMF Buds 2a".into(),
+                },
+                QueryLogRow {
+                    id: 1, // Overlapping ID from second profile DB
+                    session_id: 2,
+                    session_start: "2026-12-26T11:00:00".into(),
+                    event_ts: "2026-12-26T11:00:05".into(),
+                    action: "Battery query sent".into(),
+                    details: "Polling Galaxy Buds2".into(),
+                },
+            ],
+        };
+
+        let res = import_backup(&backup, "CMF Buds 2a");
+        match original_appdata {
+            Ok(v) => std::env::set_var("APPDATA", v),
+            Err(_) => std::env::remove_var("APPDATA"),
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        assert!(res.is_ok(), "import_backup failed: {:?}", res.err());
     }
 }

@@ -1508,7 +1508,19 @@ async function updateProfileStatusUI() {
 }
 
 // Periodic status refresh
-setInterval(updateProfileStatusUI, 15000);
+let profileStatusIntervalId = null;
+function startProfileStatusPolling() {
+  if (profileStatusIntervalId === null && !document.hidden) {
+    profileStatusIntervalId = setInterval(updateProfileStatusUI, 15000);
+  }
+}
+function stopProfileStatusPolling() {
+  if (profileStatusIntervalId !== null) {
+    clearInterval(profileStatusIntervalId);
+    profileStatusIntervalId = null;
+  }
+}
+startProfileStatusPolling();
 
 function updateBrandHint(brandKey, statusElId, textElId, activeMode = null) {
   const statusEl = document.getElementById(statusElId);
@@ -2884,17 +2896,38 @@ function drawRing(connSecs, playSecs, connected, playing, goalMet) {
   }
 }
 
-// ── Animation Loop ────────────────────────────────────────────────────────────
-function animationLoop() {
-  if (lastPlaying) {
-    pulseFactor = Math.sin(Date.now() / 250) * 0.15 + 0.85; // smooth wave
-  } else {
+// ── Animation Loop (demand-driven, ~30 FPS while playing) ──────────────────────
+let lastRingDrawMs = 0;
+function animationLoop(now = performance.now()) {
+  animationFrameId = null;
+  if (!lastPlaying || document.hidden) {
     pulseFactor = 0;
+    drawRing(lastSessConn, lastSessPlay, lastConnected, lastPlaying, lastGoalMet);
+    return;
   }
-  drawRing(lastSessConn, lastSessPlay, lastConnected, lastPlaying, lastGoalMet);
+  if (now - lastRingDrawMs >= 33) {
+    lastRingDrawMs = now;
+    pulseFactor = Math.sin(Date.now() / 250) * 0.15 + 0.85; // smooth wave
+    drawRing(lastSessConn, lastSessPlay, lastConnected, lastPlaying, lastGoalMet);
+  }
   animationFrameId = requestAnimationFrame(animationLoop);
 }
-animationLoop();
+
+function ensureAnimationRunning() {
+  if (lastPlaying && !document.hidden) {
+    if (animationFrameId === null) {
+      lastRingDrawMs = 0;
+      animationFrameId = requestAnimationFrame(animationLoop);
+    }
+  } else {
+    if (animationFrameId !== null) {
+      cancelAnimationFrame(animationFrameId);
+      animationFrameId = null;
+    }
+    pulseFactor = 0;
+    drawRing(lastSessConn, lastSessPlay, lastConnected, lastPlaying, lastGoalMet);
+  }
+}
 
 // Helper to format duration text nicely
 function fmtDurText(secs) {
@@ -3241,8 +3274,13 @@ async function updateBluetoothRadioStatus() {
 }
 
 // ── Snapshot refresh ──────────────────────────────────────────────────────────
-async function refreshSnapshot() {
-  updateBluetoothRadioStatus();
+let lastBtRadioCheckMs = 0;
+async function refreshSnapshot(forceRadioCheck = false) {
+  const nowMs = Date.now();
+  if (forceRadioCheck || nowMs - lastBtRadioCheckMs >= 3000) {
+    lastBtRadioCheckMs = nowMs;
+    updateBluetoothRadioStatus();
+  }
 
   let snap;
   try {
@@ -3281,6 +3319,7 @@ async function refreshSnapshot() {
   lastConnected = connected;
   lastPlaying = playing;
   lastGoalMet = goalMet;
+  ensureAnimationRunning();
 
   // Times
   document.getElementById('conn-time').textContent = fmtFull(sess_conn);
@@ -3901,11 +3940,48 @@ authPwdInput && authPwdInput.addEventListener('keydown', (e) => {
 // ── Tauri event: backend pushed state-changed ─────────────────────────────────
 event.listen('state-changed', async () => {
   await loadDeviceProfiles();
+  if (typeof populateProfileSelectDropdown === 'function') {
+    populateProfileSelectDropdown();
+  }
   refreshSnapshot();
 });
 
-// ── Polling timer (1 s) as safety net ────────────────────────────────────────
-setInterval(refreshSnapshot, 1000);
+// ── Polling timer (1 s) as safety net (completely stopped when hidden/minimized) ──
+let snapshotIntervalId = null;
+function startSnapshotPolling() {
+  if (snapshotIntervalId === null && !document.hidden) {
+    snapshotIntervalId = setInterval(() => {
+      if (!document.hidden) {
+        refreshSnapshot();
+      }
+    }, 1000);
+  }
+}
+function stopSnapshotPolling() {
+  if (snapshotIntervalId !== null) {
+    clearInterval(snapshotIntervalId);
+    snapshotIntervalId = null;
+  }
+}
+startSnapshotPolling();
+
+document.addEventListener('visibilitychange', () => {
+  document.body.classList.toggle('app-hidden', document.hidden);
+  if (!document.hidden) {
+    startSnapshotPolling();
+    startProfileStatusPolling();
+    loadDeviceProfiles();
+    refreshSnapshot(true);
+    ensureAnimationRunning();
+  } else {
+    stopSnapshotPolling();
+    stopProfileStatusPolling();
+    if (animationFrameId !== null) {
+      cancelAnimationFrame(animationFrameId);
+      animationFrameId = null;
+    }
+  }
+});
 
 // ── Initial draw ──────────────────────────────────────────────────────────────
 drawRing(0, 0, false, false, false);

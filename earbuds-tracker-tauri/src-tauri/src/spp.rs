@@ -422,27 +422,15 @@ fn parse_mac_str(s: &str) -> Option<u64> {
 
 #[cfg(target_os = "windows")]
 fn find_device_mac(device_name: &str) -> Option<u64> {
-    use std::os::windows::process::CommandExt;
-    let script = r#"
-        $target = "*$($env:DEVICE_NAME)*"
-        $dev = Get-PnpDevice -Class Bluetooth | Where-Object { $_.FriendlyName -like $target } | Select-Object -First 1;
-        if ($dev -and $dev.InstanceId -match 'DEV_([0-9A-Fa-f]{12})') {
-            $Matches[1]
-        }"#;
-    let mut command = std::process::Command::new("powershell");
-    command.creation_flags(0x08000000);
-    let out = command
-        .env("DEVICE_NAME", device_name)
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .output()
-        .ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let mac_str = s.lines().next()?.trim().to_string();
-    if mac_str.len() == 12 {
-        u64::from_str_radix(&mac_str, 16).ok()
-    } else {
-        None
+    let target = device_name.to_lowercase();
+    for (name, mac) in crate::pnp::list_bluetooth_devices() {
+        if name.to_lowercase().contains(&target) && mac.len() == 12 {
+            if let Ok(parsed) = u64::from_str_radix(&mac, 16) {
+                return Some(parsed);
+            }
+        }
     }
+    None
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -798,26 +786,7 @@ fn read_battery_airpods() -> Option<BatteryInfo> {
 
 #[cfg(target_os = "windows")]
 fn read_battery_pnp(device_name: &str) -> Option<BatteryInfo> {
-    use std::os::windows::process::CommandExt;
-    let script = r#"
-        $target = "*$($env:DEVICE_NAME)*"
-        $devs = Get-PnpDevice | Where-Object { $_.FriendlyName -like $target };
-        foreach ($d in $devs) {
-            $val = Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName "{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2" -ErrorAction SilentlyContinue;
-            if ($val -and $val.Data -ne $null) {
-                $val.Data;
-                break;
-            }
-        }"#;
-    let mut command = std::process::Command::new("powershell");
-    command.creation_flags(0x08000000);
-    let out = command
-        .env("DEVICE_NAME", device_name)
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .output()
-        .ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let battery_pct = s.lines().next()?.trim().parse::<u8>().ok()?;
+    let battery_pct = crate::pnp::read_battery_pnp(&device_name.to_lowercase())?;
     if battery_pct <= 100 {
         Some(BatteryInfo {
             left: Some(battery_pct),

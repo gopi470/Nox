@@ -74,11 +74,11 @@ On the release page, look in the **Assets** section for the `.msi` or `.exe` ins
 
 ## Key Features
 
-- **Custom Earbud Profiles**: Create and switch custom profiles for most Bluetooth earbuds with vendor-specific protocol overrides (GATT vs. SPP).
+- **Custom Earbud Profiles & Auto-Switching**: Create and switch custom profiles for most Bluetooth earbuds with vendor-specific protocol overrides (GATT vs. SPP). Automatically switches active profile on connection or when Windows hands over default audio output to another profiled device, cleanly closing and saving the outgoing session. When 2+ profiled devices are connected simultaneously, Nox tracks one active session at a time (following Windows' default audio output without ping-ponging).
 - **MAC Address Binding**: Binds profiles to unique Bluetooth hardware MAC addresses to prevent profile collision.
 - **Real-Time Telemetry**: Left/Right earbud & case battery percentages and charging states (via WinRT RFCOMM socket SPP or standard GATT BAS).
 - **Automatic Protocol Probing**: Auto-detects RFCOMM SPP vs. GATT capabilities on first connection and persists the chosen mode to bypass subsequent probing.
-- **Background Tracking**: Silent connection presence and media playback monitoring via WASAPI peak meters (250ms polling, 2s silence grace filter).
+- **Low-Overhead Background Tracking**: Silent connection presence and media playback monitoring via native Windows WASAPI/SetupAPI with idle-aware polling and in-memory caching.
 - **Universal Autopause**: Instantaneously pauses all active media (Spotify, Chrome/Edge, VLC, etc.) via WinRT SMTC upon earbud disconnection.
 - **Audio App Attribution**: Logs exact foreground process names generating audio playback during active tracking sessions.
 - **Interactive Analytics**: Daily usage rings, listening streak tracking, dynamic battery drain line charts, and hardware Bluetooth radio status badge.
@@ -112,8 +112,9 @@ Nox operates as a lightweight, dual-process desktop utility designed to run cont
 
 ### 1. **Tauri Backend (Rust)**
 Runs silently as a background service:
-- **Presence & Connection Monitoring**: Tracks the connection/disconnection state of paired Bluetooth devices using an optimized 500ms polling interval. Combines low-overhead active WASAPI endpoint scanning with throttled PnP checks (every 3 seconds) for a zero-CPU footprint.
-- **Audio Session Tracker**: Monitored via Windows WASAPI session peak meters to measure active playback time. Polling is done every 250ms, with 500ms start activation and a 2-second silence grace filter.
+- **Presence, Auto-Switch & Handover**: Tracks paired Bluetooth devices using native WASAPI endpoint checks and Windows SetupAPI (`SWD\MMDEVAPI`) with zero PowerShell subprocesses (`1000ms` connected / `2000ms` disconnected). Every ~3–4 seconds, checks Windows' default audio output (`GetDefaultAudioEndpoint`) to hand over sessions cleanly between multiple saved profiles.
+- **Audio Session Tracker**: Monitored via Windows WASAPI session peak meters (reusing a single COM enumerator) to measure active playback time (`500ms` when connected with a 2-second silence grace filter; paused at `2000ms` idle when disconnected). App attribution polls every `1000ms` during active sessions (`2000ms` idle).
+- **In-Memory Caching**: Caches `settings.json` and snapshot base stats (`today`, `week`, `month`, `lifetime`) in memory to avoid repeated disk I/O and SQLite queries during live UI refreshes.
 - **Battery Polling Service**: Runs a background polling thread that connects to earbuds via WinRT RFCOMM socket SPP or GATT direct services, caching battery stats periodically.
 - **Universal Autopause**: Automatically executes concurrent WinRT SMTC pause commands to all active media applications (falling back to a virtual key event) when a device disconnect is detected.
 - **Database Engine**: Embeds an SQLite database to record session telemetry, process-specific audio usage, and daily logs.
@@ -121,7 +122,8 @@ Runs silently as a background service:
 
 ### 2. **Frontend Dashboard (HTML/CSS/JS)**
 A modern dark-themed WebView2 interface accessed from the system tray:
-- **Dynamic Renderers**: Renders daily usage stats using SVG/Canvas dual-ring meters and animated audio equalizers.
+- **Zero-Overhead Tray Suspension**: When minimized or hidden to the tray, Nox calls WebView2's native `SetIsVisible(false)` + `ICoreWebView2_3::TrySuspend`, clears all JS polling timers, pauses CSS animations, and suppresses `state-changed` IPC wakeups—dropping WebView2 CPU/GPU usage to ~0% until reopened.
+- **Demand-Driven Renderers**: Renders daily usage stats using Canvas dual-ring meters and animated audio equalizers—running `requestAnimationFrame` (~30 FPS) only while playing and visible.
 - **Battery & Connection Analytics**: Displays historical graphs via ApexCharts.
 - **Dynamic Pagination**: Performs date-aware bin-packing calculations in JavaScript to slice large datasets into readable chunks.
 - **Local Persistence**: Saves UI configuration preferences inside the browser's `localStorage`.
@@ -142,13 +144,14 @@ A modern dark-themed WebView2 interface accessed from the system tray:
     └── src-tauri/             # Rust source code
         ├── src/
         │   ├── main.rs        # Tauri entrypoint
-        │   ├── lib.rs         # Commands and tray setup
+        │   ├── lib.rs         # Commands, settings cache, auto-switch, and tray setup
         │   ├── app_audio.rs   # Audio process tracking and autopause features
         │   ├── audio.rs       # WASAPI peak audio monitoring
-        │   ├── bluetooth.rs   # Audio/PnP connection detection
+        │   ├── bluetooth.rs   # WASAPI/SetupAPI connection & handover detection
         │   ├── db.rs          # SQLite migrations and querying
+        │   ├── pnp.rs         # Native Windows SetupAPI PnP helpers
         │   ├── spp.rs         # Serial port protocol for battery stats
-        │   └── tracker.rs     # Core session state driver
+        │   └── tracker.rs     # Core session state driver & stats cache
         └── Cargo.toml         # Rust backend dependencies
 ```
 

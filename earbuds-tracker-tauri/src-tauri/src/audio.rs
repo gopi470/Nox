@@ -4,9 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use log::{debug, info};
 
-const POLL_INTERVAL: Duration = Duration::from_millis(250);
+const POLL_INTERVAL_ACTIVE: Duration = Duration::from_millis(500);
+const POLL_INTERVAL_IDLE: Duration = Duration::from_millis(2000);
 const SILENCE_THRESHOLD: f32 = 0.001;
-const GRACE_CHECKS: u32 = 8;
+const GRACE_CHECKS: u32 = 4;
 
 use parking_lot::RwLock;
 
@@ -31,6 +32,7 @@ impl AudioMonitor {
 
     pub fn start(
         &self,
+        is_connected: impl Fn() -> bool + Send + 'static,
         on_play: impl Fn() + Send + 'static,
         on_pause: impl Fn() + Send + 'static,
     ) {
@@ -42,19 +44,41 @@ impl AudioMonitor {
             .name("AudioMonitor".into())
             .spawn(move || {
                 #[cfg(target_os = "windows")]
-                unsafe {
-                    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+                let enumerator: Option<windows::Win32::Media::Audio::IMMDeviceEnumerator> = unsafe {
+                    use windows::Win32::System::Com::{
+                        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+                    };
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                }
+                    CoCreateInstance(
+                        &windows::Win32::Media::Audio::MMDeviceEnumerator,
+                        None,
+                        CLSCTX_ALL,
+                    )
+                    .ok()
+                };
                 let mut silent_count: u32 = 0;
                 let mut loud_count: u32 = 0;
                 while !stop_flag.load(Ordering::SeqCst) {
+                    if !is_connected() {
+                        silent_count = 0;
+                        loud_count = 0;
+                        if playing.swap(false, Ordering::SeqCst) {
+                            on_pause();
+                        }
+                        std::thread::sleep(POLL_INTERVAL_IDLE);
+                        continue;
+                    }
+
                     let dev_name = device_name_lock.read().to_lowercase();
+                    #[cfg(target_os = "windows")]
+                    let peak = get_peak_level(enumerator.as_ref(), &dev_name).unwrap_or(0.0);
+                    #[cfg(not(target_os = "windows"))]
                     let peak = get_peak_level(&dev_name).unwrap_or(0.0);
+
                     if peak > SILENCE_THRESHOLD {
                         silent_count = 0;
                         loud_count += 1;
-                        if !playing.load(Ordering::SeqCst) && loud_count >= 2 {
+                        if !playing.load(Ordering::SeqCst) && loud_count >= 1 {
                             playing.store(true, Ordering::SeqCst);
                             info!("Audio PLAYING (peak={peak:.4})");
                             on_play();
@@ -68,7 +92,7 @@ impl AudioMonitor {
                             on_pause();
                         }
                     }
-                    std::thread::sleep(POLL_INTERVAL);
+                    std::thread::sleep(POLL_INTERVAL_ACTIVE);
                 }
             })
             .expect("Failed to spawn AudioMonitor thread");
@@ -80,9 +104,12 @@ impl AudioMonitor {
 }
 
 #[cfg(target_os = "windows")]
-fn get_peak_level(target: &str) -> Option<f32> {
+fn get_peak_level(
+    enumerator: Option<&windows::Win32::Media::Audio::IMMDeviceEnumerator>,
+    target: &str,
+) -> Option<f32> {
     use windows::{
-        core::{Interface, PWSTR},
+        core::Interface,
         Win32::{
             Media::Audio::{
                 Endpoints::IAudioMeterInformation,
@@ -90,13 +117,19 @@ fn get_peak_level(target: &str) -> Option<f32> {
                 eRender, DEVICE_STATE_ACTIVE, IAudioSessionManager2,
             },
             System::Com::{CoCreateInstance, CLSCTX_ALL, CoTaskMemFree, STGM_READ},
-            System::Com::StructuredStorage::PropVariantToStringAlloc,
+            System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc},
             Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
         },
     };
     unsafe {
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let owned;
+        let enumerator: &IMMDeviceEnumerator = match enumerator {
+            Some(e) => e,
+            None => {
+                owned = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+                &owned
+            }
+        };
         let collection: IMMDeviceCollection = enumerator
             .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
             .ok()?;
@@ -105,8 +138,10 @@ fn get_peak_level(target: &str) -> Option<f32> {
         for i in 0..count {
             let Ok(device) = collection.Item(i) else { continue };
             let Ok(store) = device.OpenPropertyStore(STGM_READ) else { continue };
-            let Ok(prop) = store.GetValue(&PKEY_Device_FriendlyName) else { continue };
-            let Ok(psz_out) = PropVariantToStringAlloc(&prop) else { continue };
+            let Ok(mut prop) = store.GetValue(&PKEY_Device_FriendlyName) else { continue };
+            let psz_out = PropVariantToStringAlloc(&prop);
+            let _ = PropVariantClear(&mut prop);
+            let Ok(psz_out) = psz_out else { continue };
             let name = psz_out.to_string().unwrap_or_default().to_lowercase();
             CoTaskMemFree(Some(psz_out.0 as *const _));
 

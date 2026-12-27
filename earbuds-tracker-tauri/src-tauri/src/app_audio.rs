@@ -14,9 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-const POLL_INTERVAL: Duration = Duration::from_millis(250);
+const POLL_INTERVAL_ACTIVE: Duration = Duration::from_millis(1000);
+const POLL_INTERVAL_IDLE: Duration = Duration::from_millis(2000);
 const SILENCE_THRESHOLD: f32 = 0.001;
-const GRACE_CHECKS: u32 = 8;
+const GRACE_CHECKS: u32 = 2;
 
 pub struct AppAudioMonitor {
     device_name: Arc<RwLock<String>>,
@@ -49,19 +50,30 @@ impl AppAudioMonitor {
             .name("AppAudioMonitor".into())
             .spawn(move || {
                 #[cfg(target_os = "windows")]
-                unsafe {
-                    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+                let enumerator: Option<windows::Win32::Media::Audio::IMMDeviceEnumerator> = unsafe {
+                    use windows::Win32::System::Com::{
+                        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+                    };
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                }
+                    CoCreateInstance(
+                        &windows::Win32::Media::Audio::MMDeviceEnumerator,
+                        None,
+                        CLSCTX_ALL,
+                    )
+                    .ok()
+                };
 
                 // key: process_name  value: (db_event_id, silence_ticks)
                 let mut active: HashMap<String, (i64, u32)> = HashMap::new();
 
                 while !stop_flag.load(Ordering::SeqCst) {
-                    let dev_name = device_name_lock.read().to_lowercase();
                     let sess_id = get_session_id();
 
                     if let Some(sid) = sess_id {
+                        let dev_name = device_name_lock.read().to_lowercase();
+                        #[cfg(target_os = "windows")]
+                        let playing_now = get_active_app_peaks_with(enumerator.as_ref(), &dev_name);
+                        #[cfg(not(target_os = "windows"))]
                         let playing_now = get_active_app_peaks(&dev_name);
 
                         // Newly active apps
@@ -90,6 +102,7 @@ impl AppAudioMonitor {
                             active.remove(&app);
                             on_stop(eid, app);
                         }
+                        std::thread::sleep(POLL_INTERVAL_ACTIVE);
                     } else {
                         // Session ended – close all open app events
                         let drained: Vec<(String, i64)> = active
@@ -99,9 +112,8 @@ impl AppAudioMonitor {
                         for (app, eid) in drained {
                             on_stop(eid, app);
                         }
+                        std::thread::sleep(POLL_INTERVAL_IDLE);
                     }
-
-                    std::thread::sleep(POLL_INTERVAL);
                 }
 
                 // Final cleanup
@@ -121,11 +133,22 @@ impl AppAudioMonitor {
 
 #[cfg(target_os = "windows")]
 pub fn get_active_app_peaks(target_device: &str) -> Vec<String> {
-    get_active_app_peaks_internal(Some(target_device))
+    get_active_app_peaks_internal(None, Some(target_device))
 }
 
 #[cfg(target_os = "windows")]
-fn get_active_app_peaks_internal(target_device: Option<&str>) -> Vec<String> {
+fn get_active_app_peaks_with(
+    enumerator: Option<&windows::Win32::Media::Audio::IMMDeviceEnumerator>,
+    target_device: &str,
+) -> Vec<String> {
+    get_active_app_peaks_internal(enumerator, Some(target_device))
+}
+
+#[cfg(target_os = "windows")]
+fn get_active_app_peaks_internal(
+    enumerator: Option<&windows::Win32::Media::Audio::IMMDeviceEnumerator>,
+    target_device: Option<&str>,
+) -> Vec<String> {
     use windows::{
         core::Interface,
         Win32::{
@@ -138,7 +161,8 @@ fn get_active_app_peaks_internal(target_device: Option<&str>) -> Vec<String> {
                 Endpoints::IAudioMeterInformation,
             },
             System::Com::{
-                CoCreateInstance, CoTaskMemFree, StructuredStorage::PropVariantToStringAlloc,
+                CoCreateInstance, CoTaskMemFree,
+                StructuredStorage::{PropVariantClear, PropVariantToStringAlloc},
                 CLSCTX_ALL, STGM_READ,
             },
             System::Threading::{
@@ -151,11 +175,17 @@ fn get_active_app_peaks_internal(target_device: Option<&str>) -> Vec<String> {
     let mut result: Vec<String> = Vec::new();
 
     unsafe {
-        let enumerator: IMMDeviceEnumerator =
-            match CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) {
-                Ok(e) => e,
-                Err(_) => return result,
-            };
+        let owned;
+        let enumerator: &IMMDeviceEnumerator = match enumerator {
+            Some(e) => e,
+            None => {
+                owned = match CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) {
+                    Ok(e) => e,
+                    Err(_) => return result,
+                };
+                &owned
+            }
+        };
 
         let collection: IMMDeviceCollection =
             match enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
@@ -179,14 +209,13 @@ fn get_active_app_peaks_internal(target_device: Option<&str>) -> Vec<String> {
                 Ok(s) => s,
                 Err(_) => continue,
             };
-            let prop = match store.GetValue(&PKEY_Device_FriendlyName) {
+            let mut prop = match store.GetValue(&PKEY_Device_FriendlyName) {
                 Ok(p) => p,
                 Err(_) => continue,
             };
-            let psz = match PropVariantToStringAlloc(&prop) {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
+            let psz = PropVariantToStringAlloc(&prop);
+            let _ = PropVariantClear(&mut prop);
+            let Ok(psz) = psz else { continue };
             let friendly = psz.to_string().unwrap_or_default().to_lowercase();
             CoTaskMemFree(Some(psz.0 as *const _));
 
@@ -286,7 +315,7 @@ fn get_active_app_peaks_internal(target_device: Option<&str>) -> Vec<String> {
 #[cfg(target_os = "windows")]
 pub fn get_all_app_peaks() -> Vec<String> {
     // Reuse the same logic but pass an empty target so the device filter always matches
-    get_active_app_peaks_internal(None)
+    get_active_app_peaks_internal(None, None)
 }
 
 #[cfg(target_os = "windows")]

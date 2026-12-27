@@ -24,7 +24,8 @@ use log::{debug, info, warn};
 #[cfg(target_os = "windows")]
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
 
-const POLL_INTERVAL: Duration = Duration::from_millis(500);
+const POLL_INTERVAL_CONNECTED: Duration = Duration::from_millis(1000);
+const POLL_INTERVAL_DISCONNECTED: Duration = Duration::from_millis(2000);
 
 use parking_lot::RwLock;
 
@@ -56,6 +57,7 @@ impl BluetoothMonitor {
         &self,
         on_connect: impl Fn() + Send + 'static,
         on_disconnect: impl Fn() + Send + 'static,
+        on_auto_switch: impl Fn(Option<&str>, &[String], bool) -> bool + Send + 'static,
     ) {
         let device_name_lock = Arc::clone(&self.device_name);
         let connected = Arc::clone(&self.connected);
@@ -65,13 +67,14 @@ impl BluetoothMonitor {
             .name("BTMonitor".into())
             .spawn(move || {
                 #[cfg(target_os = "windows")]
-                unsafe {
+                let enumerator: Option<windows::Win32::Media::Audio::IMMDeviceEnumerator> = unsafe {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                }
+                    CoCreateInstance(&windows::Win32::Media::Audio::MMDeviceEnumerator, None, CLSCTX_ALL).ok()
+                };
 
                 let mut last: Option<bool> = None;
                 let mut last_dev_name = String::new();
-                let mut ticks_since_pnp_check = 6; // start ready to check
+                let mut auto_switch_ticks: u32 = 0;
 
                 while !stop_flag.load(Ordering::SeqCst) {
                     let dev_name = device_name_lock.read().clone();
@@ -80,34 +83,39 @@ impl BluetoothMonitor {
                         last_dev_name = dev_name.clone();
                         last = None;
                         connected.store(false, Ordering::SeqCst);
-                        ticks_since_pnp_check = 6;
+                        auto_switch_ticks = 0;
                     }
 
                     if dev_name.is_empty() || dev_name == "No Profile Found" {
-                        std::thread::sleep(POLL_INTERVAL);
+                        #[cfg(target_os = "windows")]
+                        {
+                            auto_switch_ticks += 1;
+                            if auto_switch_ticks >= 2 {
+                                auto_switch_ticks = 0;
+                                let def_out = get_default_audio_output_name(enumerator.as_ref());
+                                let active_eps = get_active_wasapi_endpoint_names(enumerator.as_ref());
+                                if on_auto_switch(def_out.as_deref(), &active_eps, false) {
+                                    last = None;
+                                    last_dev_name.clear();
+                                    continue;
+                                }
+                            }
+                        }
+                        std::thread::sleep(POLL_INTERVAL_DISCONNECTED);
                         continue;
                     }
 
                     let dev_name_lower = dev_name.to_lowercase();
-                    
-                    // Optimized hybrid strategy:
-                    // check WASAPI active endpoints (fast, native) on every tick (500ms).
-                    // Fall back to MMDEVAPI PnP presence (slow, PowerShell subprocess) only once every 6 ticks (3 seconds) to prevent CPU spikes.
-                    let now_connected = match check_wasapi(&dev_name_lower) {
-                        Some(true) => {
-                            ticks_since_pnp_check = 6; // reset PnP check timer
-                            true
-                        }
-                        _ => {
-                            if ticks_since_pnp_check >= 6 {
-                                ticks_since_pnp_check = 0;
-                                check_mmdevapi_present(&dev_name_lower).unwrap_or(false)
-                            } else {
-                                ticks_since_pnp_check += 1;
-                                false
-                            }
-                        }
+
+                    // Check WASAPI active endpoints first (fast, native COM), then fall back
+                    // to native SetupAPI SWD\MMDEVAPI Present check (no PowerShell subprocess).
+                    #[cfg(target_os = "windows")]
+                    let now_connected = match check_wasapi(enumerator.as_ref(), &dev_name_lower) {
+                        Some(true) => true,
+                        _ => crate::pnp::is_mmdevapi_present(&dev_name_lower).unwrap_or(false),
                     };
+                    #[cfg(not(target_os = "windows"))]
+                    let now_connected = false;
 
                     if Some(now_connected) != last {
                         let prev = last; // capture before updating
@@ -126,7 +134,29 @@ impl BluetoothMonitor {
                         }
                     }
 
-                    std::thread::sleep(POLL_INTERVAL);
+                    // Periodically (~3-4s) check if another saved profile is the active audio
+                    // output (handover) or connected while this profile is disconnected.
+                    #[cfg(target_os = "windows")]
+                    {
+                        auto_switch_ticks += 1;
+                        let threshold = if now_connected { 3 } else { 2 };
+                        if auto_switch_ticks >= threshold {
+                            auto_switch_ticks = 0;
+                            let def_out = get_default_audio_output_name(enumerator.as_ref());
+                            let active_eps = get_active_wasapi_endpoint_names(enumerator.as_ref());
+                            if on_auto_switch(def_out.as_deref(), &active_eps, now_connected) {
+                                last = None;
+                                last_dev_name.clear();
+                                continue;
+                            }
+                        }
+                    }
+
+                    std::thread::sleep(if now_connected {
+                        POLL_INTERVAL_CONNECTED
+                    } else {
+                        POLL_INTERVAL_DISCONNECTED
+                    });
                 }
             })
             .expect("Failed to spawn BTMonitor thread");
@@ -142,7 +172,7 @@ impl BluetoothMonitor {
 #[cfg(target_os = "windows")]
 fn check_connected(target: &str) -> bool {
     // Strategy 1: WASAPI active audio endpoints — most precise signal
-    match check_wasapi(target) {
+    match check_wasapi(None, target) {
         Some(true) => {
             debug!("Strategy 1 (WASAPI active endpoint): connected");
             return true;
@@ -160,7 +190,7 @@ fn check_connected(target: &str) -> bool {
     // Strategy 2: MMDEVAPI PnP presence.
     // Windows marks SWD\MMDEVAPI entries as Present=False the moment earbuds
     // disconnect, even when BTHENUM entries linger as Present=True.
-    match check_mmdevapi_present(target) {
+    match crate::pnp::is_mmdevapi_present(target) {
         Some(true) => {
             debug!("Strategy 2 (MMDEVAPI Present): connected");
             true
@@ -178,7 +208,10 @@ fn check_connected(_target: &str) -> bool { false }
 // ── Strategy 1: WASAPI active endpoints ──────────────────────────────────────
 
 #[cfg(target_os = "windows")]
-fn check_wasapi(target: &str) -> Option<bool> {
+fn check_wasapi(
+    enumerator: Option<&windows::Win32::Media::Audio::IMMDeviceEnumerator>,
+    target: &str,
+) -> Option<bool> {
     use windows::{
         Win32::{
             Media::Audio::{
@@ -187,7 +220,7 @@ fn check_wasapi(target: &str) -> Option<bool> {
                 eRender, eCapture,
             },
             System::Com::{CoTaskMemFree, STGM_READ},
-            System::Com::StructuredStorage::PropVariantToStringAlloc,
+            System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc},
             Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
         },
     };
@@ -195,8 +228,14 @@ fn check_wasapi(target: &str) -> Option<bool> {
     let directions = [eRender, eCapture];
 
     unsafe {
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let owned;
+        let enumerator: &IMMDeviceEnumerator = match enumerator {
+            Some(e) => e,
+            None => {
+                owned = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+                &owned
+            }
+        };
 
         for direction in directions {
             let collection: IMMDeviceCollection = match enumerator
@@ -217,14 +256,13 @@ fn check_wasapi(target: &str) -> Option<bool> {
                     Ok(s) => s,
                     Err(_) => continue,
                 };
-                let prop = match store.GetValue(&PKEY_Device_FriendlyName) {
+                let mut prop = match store.GetValue(&PKEY_Device_FriendlyName) {
                     Ok(p) => p,
                     Err(_) => continue,
                 };
-                let psz_out = match PropVariantToStringAlloc(&prop) {
-                    Ok(p) => p,
-                    Err(_) => continue,
-                };
+                let psz_out = PropVariantToStringAlloc(&prop);
+                let _ = PropVariantClear(&mut prop);
+                let Ok(psz_out) = psz_out else { continue };
                 let name = psz_out.to_string().unwrap_or_default().to_lowercase();
                 CoTaskMemFree(Some(psz_out.0 as *const _));
                 debug!("WASAPI active endpoint: {name}");
@@ -245,31 +283,90 @@ fn check_wasapi(target: &str) -> Option<bool> {
 // BTHENUM entries (transport, AVRCP, HFP) are intentionally excluded because
 // they remain Present=True / Status=OK even when the device is powered off.
 
+#[cfg(not(target_os = "windows"))]
+fn check_wasapi(_enumerator: Option<&()>, _target: &str) -> Option<bool> { None }
+
 #[cfg(target_os = "windows")]
-fn check_mmdevapi_present(target: &str) -> Option<bool> {
-    use std::os::windows::process::CommandExt;
-    let script = r#"
-        $target = "*$($env:TARGET_NAME)*"
-        Get-PnpDevice |
-         Where-Object { $_.InstanceId -like 'SWD\MMDEVAPI*' -and
-                         $_.FriendlyName -like $target -and
-                         $_.Present -eq $true } |
-         Measure-Object | Select-Object -ExpandProperty Count"#;
-    let mut command = std::process::Command::new("powershell");
-    command.creation_flags(0x08000000);
-    let output = command
-        .env("TARGET_NAME", target)
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .output()
-        .ok()?;
-    let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    debug!("MMDEVAPI present count: '{s}'");
-    let count: u32 = s.parse().ok()?;
-    Some(count > 0)
+fn get_default_audio_output_name(
+    enumerator: Option<&windows::Win32::Media::Audio::IMMDeviceEnumerator>,
+) -> Option<String> {
+    use windows::Win32::{
+        Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
+        Media::Audio::{eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator},
+        System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc},
+        System::Com::{CoTaskMemFree, STGM_READ},
+    };
+    unsafe {
+        let owned;
+        let enumerator: &IMMDeviceEnumerator = match enumerator {
+            Some(e) => e,
+            None => {
+                owned = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+                &owned
+            }
+        };
+        let device = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
+        let store = device.OpenPropertyStore(STGM_READ).ok()?;
+        let mut prop = store.GetValue(&PKEY_Device_FriendlyName).ok()?;
+        let psz_out = PropVariantToStringAlloc(&prop);
+        let _ = PropVariantClear(&mut prop);
+        let psz_out = psz_out.ok()?;
+        let name = psz_out.to_string().unwrap_or_default().to_lowercase();
+        CoTaskMemFree(Some(psz_out.0 as *const _));
+        if name.is_empty() { None } else { Some(name) }
+    }
 }
 
-#[cfg(not(target_os = "windows"))]
-fn check_mmdevapi_present(_target: &str) -> Option<bool> { None }
-
-#[cfg(not(target_os = "windows"))]
-fn check_wasapi(_target: &str) -> Option<bool> { None }
+#[cfg(target_os = "windows")]
+fn get_active_wasapi_endpoint_names(
+    enumerator: Option<&windows::Win32::Media::Audio::IMMDeviceEnumerator>,
+) -> Vec<String> {
+    use windows::Win32::{
+        Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
+        Media::Audio::{
+            eCapture, eRender, IMMDeviceCollection, IMMDeviceEnumerator, MMDeviceEnumerator,
+            DEVICE_STATE_ACTIVE,
+        },
+        System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc},
+        System::Com::{CoTaskMemFree, STGM_READ},
+    };
+    let mut names = Vec::new();
+    let directions = [eRender, eCapture];
+    unsafe {
+        let owned;
+        let enumerator: &IMMDeviceEnumerator = match enumerator {
+            Some(e) => e,
+            None => {
+                let Ok(e) = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+                    return names;
+                };
+                owned = e;
+                &owned
+            }
+        };
+        for direction in directions {
+            let Ok(collection): Result<IMMDeviceCollection, _> =
+                enumerator.EnumAudioEndpoints(direction, DEVICE_STATE_ACTIVE)
+            else {
+                continue;
+            };
+            let Ok(count) = collection.GetCount() else {
+                continue;
+            };
+            for i in 0..count {
+                let Ok(device) = collection.Item(i) else { continue };
+                let Ok(store) = device.OpenPropertyStore(STGM_READ) else { continue };
+                let Ok(mut prop) = store.GetValue(&PKEY_Device_FriendlyName) else { continue };
+                let psz_out = PropVariantToStringAlloc(&prop);
+                let _ = PropVariantClear(&mut prop);
+                let Ok(psz_out) = psz_out else { continue };
+                let name = psz_out.to_string().unwrap_or_default().to_lowercase();
+                CoTaskMemFree(Some(psz_out.0 as *const _));
+                if !name.is_empty() {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names
+}

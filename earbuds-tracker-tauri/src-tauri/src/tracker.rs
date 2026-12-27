@@ -40,6 +40,15 @@ struct Inner {
 
 use parking_lot::RwLock;
 
+struct CachedStats {
+    device: String,
+    date: chrono::NaiveDate,
+    today: db::StatsPeriod,
+    week: db::StatsPeriod,
+    month: db::StatsPeriod,
+    lifetime: db::StatsPeriod,
+}
+
 pub struct Tracker {
     device_name: Arc<RwLock<String>>,
     mac_address: Arc<RwLock<Option<String>>>,
@@ -51,11 +60,14 @@ pub struct Tracker {
     audio: Arc<AudioMonitor>,
     app_audio: Arc<AppAudioMonitor>,
     inner: Arc<Mutex<Inner>>,
+    stats_cache: Arc<Mutex<Option<CachedStats>>>,
     pub battery_cache: Arc<Mutex<Option<crate::spp::BatteryInfo>>>,
     // Callback invoked on any state change (set by Tauri main)
     pub on_state_change: Arc<Mutex<Option<Box<dyn Fn() + Send + 'static>>>>,
     // Callback invoked when first-try protocol discovery completes — arg is "proprietary" or "standard"
     pub on_protocol_discovered: Arc<Mutex<Option<Box<dyn Fn(String) + Send + 'static>>>>,
+    // Callback invoked periodically by BTMonitor to check if another saved profile should be auto-switched
+    pub on_auto_switch_check: Arc<Mutex<Option<Box<dyn Fn(Option<&str>, &[String], bool) -> bool + Send + 'static>>>>,
 }
 
 fn round_to_step(val: u8, step: u8) -> u8 {
@@ -99,9 +111,11 @@ impl Tracker {
             audio: Arc::new(AudioMonitor::new(dev_name.clone())),
             app_audio: Arc::new(AppAudioMonitor::new(dev_name)),
             inner: Arc::new(Mutex::new(Inner { session: None })),
+            stats_cache: Arc::new(Mutex::new(None)),
             battery_cache: Arc::new(Mutex::new(None)),
             on_state_change: Arc::new(Mutex::new(None)),
             on_protocol_discovered: Arc::new(Mutex::new(None)),
+            on_auto_switch_check: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -109,10 +123,17 @@ impl Tracker {
         let old_name = self.get_device_name();
         if old_name != new_name {
             {
+                let last_bat = self.battery_cache.lock().clone();
                 let mut g = self.inner.lock();
+                if let Some(bat) = last_bat {
+                    if let Some(sess) = g.session.as_ref() {
+                        db::set_disconnect_battery(sess.id, bat.left, bat.right, bat.case);
+                    }
+                }
                 finalise_session(&mut g);
             }
             *self.battery_cache.lock() = None;
+            *self.stats_cache.lock() = None;
             self.bt.reset_connection_state();
             *self.device_name.write() = new_name.to_string();
             call_notify(&self.on_state_change);
@@ -290,7 +311,9 @@ impl Tracker {
         let inner_pause = Arc::clone(&self.inner);
         let notify_pause = Arc::clone(&self.on_state_change);
 
+        let bt_for_audio = Arc::clone(&self.bt);
         self.audio.start(
+            move || bt_for_audio.is_connected(),
             move || {
                 let mut g = inner_play.lock();
                 if let Some(s) = g.session.as_mut() {
@@ -327,6 +350,7 @@ impl Tracker {
         let app_handle_conn = app_handle.clone();
         let tracker_conn = Arc::clone(self);
         let tracker_disc = Arc::clone(self);
+        let auto_switch_cb = Arc::clone(&self.on_auto_switch_check);
 
         self.bt.start(
             move || {
@@ -345,7 +369,7 @@ impl Tracker {
                 });
                 info!("Session opened id={id}");
                 call_notify(&notify_conn);
-                schedule_live_write(Arc::clone(&inner_conn));
+                schedule_live_write(Arc::clone(&inner_conn), id);
 
                 // Start background battery polling loop
                 {
@@ -473,6 +497,7 @@ impl Tracker {
                 }
                 let mut g = inner_disc.lock();
                 finalise_session(&mut g);
+                tracker_disc.invalidate_stats_cache();
                 call_notify(&notify_disc);
 
                 // Autopause on disconnect logic
@@ -486,11 +511,22 @@ impl Tracker {
 
                 // Auto-exit on disconnect was removed so that the tracker remains running in the background to monitor future reconnect events.
             },
+            move |default_out, active_eps, now_connected| {
+                if let Some(ref cb) = *auto_switch_cb.lock() {
+                    cb(default_out, active_eps, now_connected)
+                } else {
+                    false
+                }
+            },
         );
     }
 
     pub fn is_connected(&self) -> bool { self.bt.is_connected() }
     pub fn is_playing(&self) -> bool   { self.audio.is_playing() }
+
+    pub fn invalidate_stats_cache(&self) {
+        *self.stats_cache.lock() = None;
+    }
 
     pub fn get_snapshot(&self) -> Snapshot {
         let (sess_conn, sess_play) = {
@@ -500,15 +536,36 @@ impl Tracker {
         let connected = self.bt.is_connected();
         let playing   = self.audio.is_playing() && connected;
 
-        let today      = chrono::Local::now().date_naive();
-        let week_start = today - chrono::Duration::days(today.weekday().num_days_from_monday() as i64);
-        let month_start= today.with_day(1).unwrap_or(today);
-
+        let today = chrono::Local::now().date_naive();
         let dev = self.get_device_name();
-        let mut today_s = db::get_stats_for_range(&dev, &today, &today);
-        let mut week_s  = db::get_stats_for_range(&dev, &week_start, &today);
-        let mut month_s = db::get_stats_for_range(&dev, &month_start, &today);
-        let mut life_s  = db::get_lifetime_stats(&dev);
+
+        let (mut today_s, mut week_s, mut month_s, mut life_s) = {
+            let mut cache = self.stats_cache.lock();
+            let valid = cache
+                .as_ref()
+                .map(|c| c.device == dev && c.date == today)
+                .unwrap_or(false);
+            if valid {
+                let c = cache.as_ref().unwrap();
+                (c.today.clone(), c.week.clone(), c.month.clone(), c.lifetime.clone())
+            } else {
+                let week_start = today - chrono::Duration::days(today.weekday().num_days_from_monday() as i64);
+                let month_start = today.with_day(1).unwrap_or(today);
+                let t = db::get_stats_for_range(&dev, &today, &today);
+                let w = db::get_stats_for_range(&dev, &week_start, &today);
+                let m = db::get_stats_for_range(&dev, &month_start, &today);
+                let l = db::get_lifetime_stats(&dev);
+                *cache = Some(CachedStats {
+                    device: dev,
+                    date: today,
+                    today: t.clone(),
+                    week: w.clone(),
+                    month: m.clone(),
+                    lifetime: l.clone(),
+                });
+                (t, w, m, l)
+            }
+        };
 
         // Add unsaved current session
         for s in [&mut today_s, &mut week_s, &mut month_s, &mut life_s] {
@@ -526,6 +583,7 @@ impl Tracker {
 
     pub fn reset_all(&self) {
         db::reset_all_data();
+        self.invalidate_stats_cache();
         call_notify(&self.on_state_change);
     }
 }
@@ -572,13 +630,16 @@ fn finalise_session(g: &mut Inner) {
     }
 }
 
-fn schedule_live_write(inner: Arc<Mutex<Inner>>) {
+fn schedule_live_write(inner: Arc<Mutex<Inner>>, session_id: i64) {
     std::thread::spawn(move || {
         let mut live_write_counter = 0;
         loop {
             std::thread::sleep(Duration::from_secs(1));
             let mut g = inner.lock();
             if let Some(s) = &mut g.session {
+                if s.id != session_id {
+                    break;
+                }
                 let now = Instant::now();
                 let delta = now.checked_duration_since(s.last_tick).unwrap_or_default().as_secs_f64();
                 

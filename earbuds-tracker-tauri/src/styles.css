@@ -817,10 +817,16 @@ body.font-ndot .streak-label {
   color: #818cf8;
 }
 
+body.app-hidden *,
+body.app-hidden *::before,
+body.app-hidden *::after {
+  animation-play-state: paused !important;
+  transition: none !important;
+}
+
 .bt-indicator-badge.bt-on .bt-status-dot {
   background-color: #818cf8;
   box-shadow: 0 0 8px #818cf8;
-  animation: bt-pulse 2s infinite;
 }
 
 /* Off/Disabled State */

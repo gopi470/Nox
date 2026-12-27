@@ -13,13 +13,14 @@ This folder contains the Tauri (v2) desktop application codebase for **Nox**. It
   - `fonts/` - Holds NDot and other bespoke typefaces.
 - `src-tauri/` - **Rust Desktop Backend**
   - `src/main.rs` - Tauri process entry point.
-  - `src/lib.rs` - Commands registry for communication between Frontend JS and Rust (e.g. settings storage, verifying logon credentials, querying battery).
-  - `src/bluetooth.rs` - Device status, connection monitoring (WASAPI/PnP hybrid), and native radio state telemetry.
-  - `src/audio.rs` - WASAPI peak loudness metrics for global playback measurement.
+  - `src/lib.rs` - Commands registry, in-memory `SETTINGS_CACHE`, auto-switch handover, WebView2 `TrySuspend`/`Resume` lifecycle, and tray setup.
+  - `src/bluetooth.rs` - Device status, connection monitoring (WASAPI/SetupAPI hybrid), automatic profile handover triggers, and native radio state telemetry.
+  - `src/pnp.rs` - Native Windows SetupAPI PnP queries (`SWD\MMDEVAPI` presence, Bluetooth device/MAC enumeration, HFP battery property) with zero PowerShell subprocesses.
+  - `src/audio.rs` - WASAPI peak loudness metrics for global playback measurement (skips polling when disconnected).
   - `src/app_audio.rs` - Audio process attribution tracking and universal SMTC autopause logic.
   - `src/db.rs` - SQLite schema definition, read/write helper queries, and connection logging.
-  - `src/spp.rs` - Proprietary SPP RFCOMM sockets to poll Bluetooth battery levels.
-  - `src/tracker.rs` - Active session state driver loop.
+  - `src/spp.rs` - Proprietary SPP RFCOMM sockets and BLE/PnP fallbacks to poll Bluetooth battery levels.
+  - `src/tracker.rs` - Active session state driver loop, in-memory snapshot stats cache, and handover session finalization.
 
 ---
 
